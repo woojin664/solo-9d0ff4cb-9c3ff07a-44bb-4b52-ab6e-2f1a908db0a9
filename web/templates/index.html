@@ -41,15 +41,31 @@
       </tbody>
     </table>
     <div class="row">
+      <button id="read-a" class="secondary">只读 A</button>
+      <button id="read-b" class="secondary">只读 B</button>
       <button id="read-both" class="primary">同时读取两路</button>
       <label class="inline"><input id="same-txid" type="checkbox" checked> 强制两路同事务号</label>
-      <span class="hint">点击后两路会并行发出，结果按通道分别显示。</span>
+      <span class="hint">单独读同一段可见缓存命中；两路并行发出，结果按通道分别显示。</span>
     </div>
   </section>
 
   <section class="card">
     <h2>仪表行为控制（模拟器）</h2>
     <div class="control-grid">
+      <div>
+        <label>切换模拟读数（寄存器值整体偏移）</label>
+        <div class="row">
+          <input id="reading-bias" type="number" step="10" value="100">
+          <button data-action="reading">应用读数</button>
+          <button data-action="reading" data-bias="0" class="ghost">读数归零</button>
+          <span id="reading-label" class="pill">偏移 0</span>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <button id="clear-cache" class="ghost">清空读数缓存</button>
+          <span class="hint">切换读数后立即重读，或等 5 秒缓存过期。</span>
+        </div>
+        <p class="hint">读数在请求到达仪表时取定；延迟或乱序回包不会改变本次读数。</p>
+      </div>
       <div>
         <label>统一延迟回包</label>
         <div class="row">
@@ -106,6 +122,7 @@
       <dl id="meter-stats"><dd class="muted">加载中…</dd></dl>
     </div>
     <p class="hint">「instrument txids」列出仪表实际看到的事务号：两路同号时，这里应看到被网关改写后的不同值。</p>
+    <p class="hint">「仪表实收笔数」是仪表真正收到的 FC03 请求数；读数被缓存复用时不增加。「缓存命中」是网关直接复用读数、没有打扰仪表的次数。</p>
   </section>
 </main>
 

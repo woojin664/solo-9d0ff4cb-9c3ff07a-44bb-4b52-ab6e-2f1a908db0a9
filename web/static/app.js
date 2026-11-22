@@ -73,6 +73,34 @@ async function readBoth() {
   }
 }
 
+function readOneChannel(channel) {
+  const button = $(`read-${channel}`);
+  button.disabled = true;
+  if (channel === "b" && $("same-txid").checked) {
+    $("b-txid").value = $("a-txid").value;
+  }
+  const effectiveTxid = Number($(`${channel}-txid`).value);
+  markPending(channel);
+  const started = performance.now();
+  return fetch("/api/read", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(spec(channel, effectiveTxid)),
+  })
+    .then((response) => response.json())
+    .then((result) => {
+      renderResult(channel, result, effectiveTxid);
+      $("control-status").textContent =
+        `${channel.toUpperCase()} 路读取已返回，耗时 ${Math.round(performance.now() - started)} ms`;
+    })
+    .catch((err) =>
+      renderResult(channel, {ok: false, error: String(err)}, effectiveTxid))
+    .finally(() => {
+      button.disabled = false;
+      refreshStats();
+    });
+}
+
 async function meterAction(action, value, button) {
   const previous = button.textContent;
   button.disabled = true;
@@ -87,6 +115,8 @@ async function meterAction(action, value, button) {
       payload = {value};
     } else if (action === "stall") {
       payload = {count: 1, ms: $("stall-ms").value};
+    } else if (action === "reading") {
+      payload = {bias: value !== undefined ? value : $("reading-bias").value};
     }
     const response = await fetch(`/api/meter/${action}`, {
       method: "POST",
@@ -100,8 +130,12 @@ async function meterAction(action, value, button) {
       const settings = data.settings || {};
       $("control-status").textContent =
         `已应用：延迟 ${settings.delay_ms} ms · 顺序 ${settings.mode} · ` +
-        `仪表${settings.offline ? "离线" : "在线"} · 剩余卡住次数 ${settings.stall_next}`;
+        `仪表${settings.offline ? "离线" : "在线"} · 剩余卡住次数 ${settings.stall_next} · ` +
+        `读数偏移 ${settings.reading_bias}`;
       if (settings.mode) $("mode-label").textContent = settings.mode;
+      if (settings.reading_bias != null) {
+        $("reading-label").textContent = `偏移 ${settings.reading_bias}`;
+      }
     }
   } catch (err) {
     $("control-status").textContent = `控制失败：${err}`;
@@ -128,12 +162,16 @@ async function refreshStats() {
         gateway.upstream_connected ? "ok" : "bad"],
       ["在途读取", gateway.inflight],
       ["累计请求", gateway.requests_total],
-      ["成功回包", gateway.responses_total],
+      ["仪表成功回包", gateway.responses_total],
+      ["缓存应答（未打扰仪表）", gateway.cache_hits, gateway.cache_hits ? "ok" : ""],
       ["超时", gateway.timeouts_total, gateway.timeouts_total ? "bad" : ""],
       ["丢弃迟到回包", gateway.late_responses_dropped,
         gateway.late_responses_dropped ? "bad" : ""],
       ["仪表异常转发", gateway.upstream_exceptions_relayed],
       ["仪表重连次数", gateway.upstream_connects],
+      ["缓存未命中", gateway.cache_misses],
+      ["缓存条目", gateway.cache_entries],
+      ["缓存清空次数", gateway.cache_invalidations],
       ["最近错误", gateway.last_upstream_error || "—"],
     ]);
     $("banner").textContent = gateway.upstream_connected
@@ -161,15 +199,38 @@ async function refreshStats() {
       ["剩余卡住", settings.stall_next],
       ["累计接受连接", meter.connections_accepted],
       ["拒绝的额外连接", meter.connections_rejected],
+      ["仪表实收笔数", meter.requests_received],
+      ["当前读数偏移", settings.reading_bias],
       ["instrument txids", txids || "—"],
     ]);
     if (settings.mode) $("mode-label").textContent = settings.mode;
+    if (settings.reading_bias != null) {
+      $("reading-label").textContent = `偏移 ${settings.reading_bias}`;
+    }
   } catch (err) {
     renderDl($("meter-stats"), [["状态", "不可用", "bad"]]);
   }
 }
 
 $("read-both").addEventListener("click", readBoth);
+$("read-a").addEventListener("click", () => readOneChannel("a"));
+$("read-b").addEventListener("click", () => readOneChannel("b"));
+$("clear-cache").addEventListener("click", async () => {
+  const button = $("clear-cache");
+  button.disabled = true;
+  try {
+    const data = await fetch("/api/gateway/cache/clear", {method: "POST"})
+      .then((response) => response.json());
+    $("control-status").textContent = data.ok
+      ? `读数缓存已清空（${data.cleared} 个寄存器）`
+      : `清空缓存失败：${data.error || "未知错误"}`;
+  } catch (err) {
+    $("control-status").textContent = `清空缓存失败：${err}`;
+  } finally {
+    button.disabled = false;
+    refreshStats();
+  }
+});
 $("same-txid").addEventListener("change", (event) => {
   $("b-txid").disabled = event.target.checked;
   if (event.target.checked) $("b-txid").value = $("a-txid").value;

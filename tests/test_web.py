@@ -61,16 +61,36 @@ class BackgroundRig:
 def rig(monkeypatch):
     rig = BackgroundRig()
     rig.start()
+    status_port = _unused_port()
+
+    async def serve_status():
+        from common.httpjson import HttpJsonServer
+
+        async def dispatch(method, target):
+            path = target.split("?", 1)[0]
+            if method == "GET" and path == "/stats":
+                return 200, rig.gateway.stats_snapshot()
+            if method == "POST" and path == "/cache/clear":
+                return 200, {"ok": True,
+                             "cleared": rig.gateway._invalidate_cache()}
+            return 404, {"error": "not found"}
+
+        server = HttpJsonServer(dispatch, "127.0.0.1", status_port)
+        await server.start()
+        return server
+
+    rig.status_server = rig.run(serve_status())
     monkeypatch.setattr(web_app, "GATEWAY_HOST", "127.0.0.1")
     monkeypatch.setattr(web_app, "GATEWAY_PORT", rig.gateway.listen_port)
     monkeypatch.setattr(web_app, "GATEWAY_STATUS_HOST", "127.0.0.1")
-    monkeypatch.setattr(web_app, "GATEWAY_STATUS_PORT", _unused_port())
+    monkeypatch.setattr(web_app, "GATEWAY_STATUS_PORT", status_port)
     monkeypatch.setattr(web_app, "METER_CONTROL_HOST", "127.0.0.1")
     monkeypatch.setattr(web_app, "METER_CONTROL_PORT", _unused_port())
     monkeypatch.setattr(web_app, "CLIENT_TIMEOUT", 3.0)
     try:
         yield rig
     finally:
+        rig.run(rig.status_server.stop())
         rig.stop()
 
 
@@ -86,6 +106,8 @@ def test_index_page_renders(rig):
     assert response.status_code == 200
     body = response.get_data(as_text=True)
     assert "同时读取两路" in body
+    assert "只读 A" in body and "只读 B" in body
+    assert "仪表实收笔数" in body and "缓存命中" in body
     assert "app.js" in body
 
 
@@ -102,6 +124,58 @@ def test_read_both_with_identical_transaction_ids(rig):
     assert reads[0]["transaction_id"] == 7 and reads[1]["transaction_id"] == 7
     assert reads[0]["registers"] == [register_value(0), register_value(1)]
     assert reads[1]["registers"] == [register_value(a) for a in (100, 101, 102)]
+
+
+def test_single_channel_read_is_served_from_cache(rig):
+    client = web_app.app.test_client()
+    first = client.post("/api/read", json={
+        "address": 20, "quantity": 4, "transaction_id": 21, "unit_id": 1,
+    }).get_json()
+    assert first["ok"] and first["registers"] == [
+        register_value(a) for a in range(20, 24)
+    ]
+    sent = rig.run(_meter_requests(rig))
+    second = client.post("/api/read", json={
+        "address": 21, "quantity": 2, "transaction_id": 22, "unit_id": 1,
+    }).get_json()
+    assert second["ok"] and second["transaction_id"] == 22
+    assert second["registers"] == [register_value(21), register_value(22)]
+    assert rig.run(_meter_requests(rig)) == sent
+    stats = rig.run(_stats(rig))
+    assert stats["cache_hits"] == 1
+
+
+def test_changing_the_meter_reading_is_visible_after_cache_clear(rig):
+    client = web_app.app.test_client()
+    client.post("/api/read", json={
+        "address": 30, "quantity": 2, "transaction_id": 1, "unit_id": 1,
+    })
+    rig.run(rig.meter.apply(reading_bias=500))
+    # Still cached, so the old reading is intentionally returned.
+    cached = client.post("/api/read", json={
+        "address": 30, "quantity": 2, "transaction_id": 2, "unit_id": 1,
+    }).get_json()
+    assert cached["registers"] == [register_value(30), register_value(31)]
+    assert rig.run(_stats(rig))["cache_hits"] == 1
+
+    cleared = client.post("/api/gateway/cache/clear").get_json()
+    assert cleared["ok"] is True and cleared["cleared"] == 2
+    fresh = client.post("/api/read", json={
+        "address": 30, "quantity": 2, "transaction_id": 3, "unit_id": 1,
+    }).get_json()
+    assert fresh["registers"] == [
+        (register_value(30) + 500) & 0xFFFF,
+        (register_value(31) + 500) & 0xFFFF,
+    ]
+    rig.run(rig.meter.apply(reading_bias=0))
+
+
+async def _meter_requests(rig):
+    return rig.meter.requests_received
+
+
+async def _stats(rig):
+    return rig.gateway.stats_snapshot()
 
 
 def test_ui_surfaces_timeout(rig):
@@ -172,21 +246,10 @@ def test_meter_state_endpoint_is_bridged(rig, monkeypatch):
         rig.run(stop())
 
 
-def test_gateway_state_endpoint_reports_stats(rig, monkeypatch):
-    status_port = _unused_port()
-    from common.httpjson import JsonStatusServer
-
-    async def serve():
-        server = JsonStatusServer(rig.gateway.stats_snapshot, "127.0.0.1", status_port)
-        await server.start()
-        return server
-
-    server = rig.run(serve())
-    monkeypatch.setattr(web_app, "GATEWAY_STATUS_PORT", status_port)
-    try:
-        client = web_app.app.test_client()
-        payload = client.get("/api/gateway/state").get_json()
-        assert payload["upstream_connected"] is True
-        assert "timeouts_total" in payload
-    finally:
-        rig.run(server.stop())
+def test_gateway_state_endpoint_reports_stats(rig):
+    client = web_app.app.test_client()
+    payload = client.get("/api/gateway/state").get_json()
+    assert payload["upstream_connected"] is True
+    assert "timeouts_total" in payload
+    assert "cache_hits" in payload
+    assert "cache_entries" in payload

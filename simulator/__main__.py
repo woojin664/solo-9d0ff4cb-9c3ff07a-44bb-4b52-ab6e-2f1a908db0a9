@@ -8,6 +8,7 @@ The simulated meter content is deterministic and lives in
   POST /offline?value=1|0      drop the client and refuse new connections
   POST /stall?count=1&ms=5000  hold the next N responses for N ms
   POST /window?ms=40           spacing applied when answering in reverse
+  POST /reading?bias=100       shift every register value (change the reading)
   POST /reset                  restore normal behaviour
   GET  /state                  current settings plus the last frames seen
 """
@@ -23,7 +24,7 @@ from simulator.meter import MeterSimulator
 
 log = logging.getLogger(__name__)
 
-CONTROL_ACTIONS = {"delay", "mode", "offline", "stall", "window", "reset"}
+CONTROL_ACTIONS = {"delay", "mode", "offline", "stall", "window", "reading", "reset"}
 
 
 def _query(target: str) -> tuple[str, dict[str, str]]:
@@ -65,9 +66,11 @@ def make_dispatcher(meter: MeterSimulator):
                                   stall_ms=float(params.get("ms", "5000")))
             elif action == "window":
                 await meter.apply(order_stagger_ms=float(params.get("ms", "40")))
+            elif action == "reading":
+                await meter.apply(reading_bias=int(params.get("bias", "0")))
             elif action == "reset":
                 await meter.apply(delay_ms=0, mode="normal", offline=False,
-                                  stall_next=0, stall_ms=5000)
+                                  stall_next=0, stall_ms=5000, reading_bias=0)
         except (TypeError, ValueError) as exc:
             return 400, {"error": str(exc)}
         return 200, meter.state()

@@ -8,6 +8,8 @@ GATEWAY_REQUEST_TIMEOUT           seconds to wait for the meter (default 3.0)
 GATEWAY_CONNECT_TIMEOUT           seconds for the meter TCP connect (default 2.0)
 GATEWAY_RECONNECT_DELAY           pause between reconnect attempts (default 0.5)
 GATEWAY_MAX_INFLIGHT              per-device in-flight cap (default 4096)
+GATEWAY_CACHE_TTL                 seconds a successful reading stays reusable
+                                  (default 5.0, 0 disables the cache)
 GATEWAY_STATUS_HOST/PORT          JSON status endpoint (default 0.0.0.0:8081)
 """
 
@@ -17,7 +19,7 @@ import asyncio
 import logging
 import os
 
-from common.httpjson import JsonStatusServer
+from common.httpjson import HttpJsonServer
 from gateway.core import GatewayConfig, ModbusGateway
 
 
@@ -45,16 +47,30 @@ def config_from_env() -> GatewayConfig:
         connect_timeout=_env_float("GATEWAY_CONNECT_TIMEOUT", 2.0),
         reconnect_delay=_env_float("GATEWAY_RECONNECT_DELAY", 0.5),
         max_inflight=_env_int("GATEWAY_MAX_INFLIGHT", 4096),
+        cache_ttl=_env_float("GATEWAY_CACHE_TTL", 5.0),
     )
 
 
 async def serve() -> None:
     gateway = ModbusGateway(config_from_env())
-    status = JsonStatusServer(
-        provider=gateway.stats_snapshot,
+
+    async def dispatch(method: str, target: str) -> tuple[int, object]:
+        path = target.split("?", 1)[0]
+        if method == "GET":
+            if path == "/stats":
+                return 200, gateway.stats_snapshot()
+            if path == "/health":
+                return 200, {"ok": True}
+            return 404, {"error": "not found"}
+        if method == "POST" and path == "/cache/clear":
+            removed = gateway._invalidate_cache()
+            return 200, {"ok": True, "cleared": removed}
+        return 405, {"error": f"{method} not supported for {path}"}
+
+    status = HttpJsonServer(
+        dispatch,
         host=os.environ.get("GATEWAY_STATUS_HOST", "0.0.0.0"),
         port=_env_int("GATEWAY_STATUS_PORT", 8081),
-        routes={"/health": lambda: {"ok": True}},
     )
     await gateway.start()
     await status.start()

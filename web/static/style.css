@@ -85,6 +85,7 @@ button {
 }
 button:hover { border-color: var(--accent); }
 button.primary { background: var(--accent); color: #03131f; border-color: var(--accent); font-weight: 600; }
+button.secondary { border-color: var(--accent); color: var(--accent); }
 button.danger { border-color: var(--bad); color: var(--bad); }
 button.ghost { color: var(--muted); }
 button:disabled { opacity: .55; cursor: progress; }

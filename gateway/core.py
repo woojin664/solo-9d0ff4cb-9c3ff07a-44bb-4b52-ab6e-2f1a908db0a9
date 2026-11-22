@@ -18,6 +18,8 @@ from dataclasses import asdict, dataclass, field
 
 from common import modbus
 
+from .cache import ReadingCache
+
 log = logging.getLogger(__name__)
 
 
@@ -38,6 +40,9 @@ class GatewayConfig:
     # margin, otherwise a very late answer could be matched to a newer request
     # that reused the id.
     late_response_quarantine: float = 30.0
+    # Successful readings stay reusable for this long, counted from the moment
+    # the request was written to the meter.  Zero disables the read cache.
+    cache_ttl: float = 5.0
 
     def __post_init__(self) -> None:
         if self.late_response_quarantine < self.request_timeout * 2:
@@ -60,6 +65,9 @@ class GatewayStats:
     upstream_disconnects: int = 0
     upstream_connect_failures: int = 0
     last_upstream_error: str | None = None
+    cache_hits: int = 0
+    cache_misses: int = 0
+    cache_invalidations: int = 0
 
 
 @dataclass
@@ -68,7 +76,29 @@ class _PendingRequest:
     client_txid: int
     unit_id: int
     session: "_ClientSession"
+    start_address: int = 0
+    quantity: int = 0
+    # Issued when the request is written to the meter.  Used to decide which
+    # of two overlapping answers is the newer one.
+    sequence: int = 0
+    cache_expires_at: float = 0.0
     timer: asyncio.TimerHandle | None = None
+
+
+@dataclass
+class _Tombstone:
+    """Metadata kept after a request was abandoned.
+
+    ``until`` guards the internal transaction id from reuse.  The remaining
+    fields let a genuinely late answer still contribute to the read cache.
+    """
+
+    until: float
+    unit_id: int = 0
+    start_address: int = 0
+    quantity: int = 0
+    sequence: int = 0
+    cache_expires_at: float = 0.0
 
 
 @dataclass(eq=False)
@@ -273,6 +303,9 @@ class _UpstreamLink:
                     self._queue.get_nowait()
             self._gateway._fail_all_pending(modbus.EXCEPTION_GATEWAY_TARGET_FAILED,
                                             reason)
+            # A lost meter link invalidates every reading: the device may have
+            # been rebooted or reconfigured while the gateway could not see it.
+            self._gateway._invalidate_cache()
 
     async def _read_loop(self, reader: asyncio.StreamReader) -> None:
         while True:
@@ -302,8 +335,10 @@ class ModbusGateway:
         self.config = config
         self.stats = GatewayStats()
         self._pending: dict[int, _PendingRequest] = {}
-        self._tombstones: dict[int, float] = {}
+        self._tombstones: dict[int, _Tombstone] = {}
         self._next_txid = 1
+        self._next_sequence = 1
+        self._cache = ReadingCache()
         self._sessions: set[_ClientSession] = set()
         self._next_session_id = 1
         self._server: asyncio.base_events.Server | None = None
@@ -391,15 +426,31 @@ class ModbusGateway:
             return
 
         self.stats.requests_total += 1
-        if len(self._pending) >= self.config.max_inflight:
-            self.stats.rejected_busy += 1
-            self._send_exception(session, request.transaction_id, request.unit_id,
-                                 modbus.EXCEPTION_SERVER_DEVICE_BUSY)
-            return
         if not self._link.connected:
             self.stats.rejected_not_connected += 1
             self._send_exception(session, request.transaction_id, request.unit_id,
                                  modbus.EXCEPTION_GATEWAY_PATH_UNAVAILABLE)
+            return
+
+        if self.config.cache_ttl > 0:
+            cached = self._cache.lookup(
+                request.unit_id, request.start_address, request.quantity,
+                asyncio.get_running_loop().time(),
+            )
+            if cached is not None:
+                self.stats.cache_hits += 1
+                log.debug("cache hit: unit %d addr %d qty %d (client txid 0x%04X)",
+                          request.unit_id, request.start_address, request.quantity,
+                          request.transaction_id)
+                self._deliver_read_response(session, request.transaction_id,
+                                            request.unit_id, cached)
+                return
+            self.stats.cache_misses += 1
+
+        if len(self._pending) >= self.config.max_inflight:
+            self.stats.rejected_busy += 1
+            self._send_exception(session, request.transaction_id, request.unit_id,
+                                 modbus.EXCEPTION_SERVER_DEVICE_BUSY)
             return
 
         internal_txid = self._allocate_txid()
@@ -409,11 +460,19 @@ class ModbusGateway:
                                  modbus.EXCEPTION_SERVER_DEVICE_BUSY)
             return
 
+        now = asyncio.get_running_loop().time()
+        sequence = self._next_sequence
+        self._next_sequence += 1
+        cache_ttl = self.config.cache_ttl if self.config.cache_ttl > 0 else 0.0
         pending = _PendingRequest(
             internal_txid=internal_txid,
             client_txid=request.transaction_id,
             unit_id=request.unit_id,
             session=session,
+            start_address=request.start_address,
+            quantity=request.quantity,
+            sequence=sequence,
+            cache_expires_at=now + cache_ttl if cache_ttl else 0.0,
         )
         self._pending[internal_txid] = pending
         session.pending.add(internal_txid)
@@ -443,10 +502,13 @@ class ModbusGateway:
         internal_txid = frame.transaction_id
         pending = self._pending.get(internal_txid)
         if pending is None:
-            self.stats.late_responses_dropped += 1
-            log.info("dropping late/unknown meter response txid 0x%04X", internal_txid)
+            self._route_late_frame(internal_txid, frame)
             return
+        self._route_live_frame(pending, frame)
 
+    def _route_live_frame(self, pending: _PendingRequest,
+                          frame: modbus.RawFrame) -> None:
+        internal_txid = pending.internal_txid
         try:
             decoded = modbus.decode_read_holding_response(frame)
         except modbus.ModbusExceptionPDU as exc:
@@ -467,12 +529,56 @@ class ModbusGateway:
 
         self._finish_pending(internal_txid)
         self.stats.responses_total += 1
+        self._remember(pending, decoded.registers)
+        self._deliver_read_response(pending.session, pending.client_txid,
+                                    pending.unit_id, decoded.registers)
+
+    def _route_late_frame(self, internal_txid: int,
+                          frame: modbus.RawFrame) -> None:
+        """An answer whose request timed out, disconnected or was otherwise lost.
+
+        The caller is gone (or already has an error), so the answer is never
+        delivered.  If the request is still within its cache window its values
+        may still be worth keeping: an answer for an older request fills only
+        the addresses that no newer request has overwritten, and never resets
+        the expiry that was fixed when the request was sent.
+        """
+        tombstone = self._tombstones.get(internal_txid)
+        stored = 0
+        if tombstone is not None and tombstone.cache_expires_at:
+            try:
+                decoded = modbus.decode_read_holding_response(frame)
+            except (modbus.ModbusExceptionPDU, modbus.ModbusDecodeError):
+                decoded = None
+            if decoded is not None:
+                stored = self._store(tombstone.unit_id, tombstone.start_address,
+                                     decoded.registers, tombstone.sequence,
+                                     tombstone.cache_expires_at)
+        self.stats.late_responses_dropped += 1
+        log.info("dropping late/unknown meter response txid 0x%04X (%d cache "
+                 "address(es) refreshed)", internal_txid, stored)
+
+    def _remember(self, pending: _PendingRequest,
+                  registers: tuple[int, ...]) -> int:
+        return self._store(pending.unit_id, pending.start_address, registers,
+                           pending.sequence, pending.cache_expires_at)
+
+    def _store(self, unit_id: int, start_address: int,
+               registers: tuple[int, ...], sequence: int,
+               expires_at: float) -> int:
+        if not expires_at or not registers:
+            return 0
+        return self._cache.store(unit_id, start_address, registers, sequence,
+                                 expires_at, asyncio.get_running_loop().time())
+
+    def _deliver_read_response(self, session: _ClientSession, transaction_id: int,
+                               unit_id: int, registers: tuple[int, ...]) -> None:
         response = modbus.ReadHoldingResponse(
-            transaction_id=pending.client_txid,
-            unit_id=pending.unit_id,
-            registers=decoded.registers,
+            transaction_id=transaction_id,
+            unit_id=unit_id,
+            registers=registers,
         ).encode()
-        pending.session.enqueue(response)
+        session.enqueue(response)
 
     def _finish_pending(self, internal_txid: int, quarantine: bool = False) -> _PendingRequest | None:
         pending = self._pending.pop(internal_txid, None)
@@ -483,8 +589,14 @@ class ModbusGateway:
             pending.timer = None
         pending.session.pending.discard(internal_txid)
         if quarantine:
-            self._tombstones[internal_txid] = (
-                asyncio.get_running_loop().time() + self.config.late_response_quarantine
+            self._tombstones[internal_txid] = _Tombstone(
+                until=asyncio.get_running_loop().time()
+                + self.config.late_response_quarantine,
+                unit_id=pending.unit_id,
+                start_address=pending.start_address,
+                quantity=pending.quantity,
+                sequence=pending.sequence,
+                cache_expires_at=pending.cache_expires_at,
             )
         return pending
 
@@ -506,11 +618,8 @@ class ModbusGateway:
                      pending.client_txid)
 
     def _drop_session_pending(self, session: _ClientSession) -> None:
-        now = asyncio.get_running_loop().time()
         for internal_txid in list(session.pending):
-            pending = self._finish_pending(internal_txid)
-            if pending is not None:
-                self._tombstones[internal_txid] = now + self.config.late_response_quarantine
+            self._finish_pending(internal_txid, quarantine=True)
 
     def _fail_all_pending(self, exception_code: int, reason: str) -> None:
         if not self._pending:
@@ -538,7 +647,8 @@ class ModbusGateway:
 
     def _allocate_txid(self) -> int | None:
         now = asyncio.get_running_loop().time()
-        expired = [txid for txid, until in self._tombstones.items() if until <= now]
+        expired = [txid for txid, tombstone in self._tombstones.items()
+                   if tombstone.until <= now]
         for txid in expired:
             del self._tombstones[txid]
         for _ in range(0x10000):
@@ -563,8 +673,18 @@ class ModbusGateway:
         log.info("meter link re-established; cleared %d stale txid tombstone(s)",
                  tombstones)
 
+    def _invalidate_cache(self) -> int:
+        removed = self._cache.clear()
+        if removed:
+            self.stats.cache_invalidations += 1
+            log.info("read cache cleared; dropped %d cached register(s)", removed)
+        return removed
+
     def stats_snapshot(self) -> dict:
         snapshot = asdict(self.stats)
         snapshot["inflight"] = len(self._pending)
         snapshot["upstream_connected"] = self._link.connected
+        snapshot["cache_entries"] = self._cache.size(
+            asyncio.get_running_loop().time()
+        )
         return snapshot

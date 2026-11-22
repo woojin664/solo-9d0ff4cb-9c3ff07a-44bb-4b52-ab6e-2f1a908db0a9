@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible smoke run for the three scenarios the brief asks for.
+"""Reproducible smoke run for the scenarios the brief asks for.
 
 Run it against a live stack (docker compose up) or against local processes:
 
@@ -18,6 +18,12 @@ Scenarios
      and the answer that arrives late is dropped
   3. meter disconnects while a read is in flight, new reads fail fast, and
      reads work again after the meter returns
+  4. a repeated sub-range is served from the gateway's read cache; the meter
+     never sees the second request
+  5. two overlapping reads are answered out of order: the later request wins
+     the overlapping addresses, the older answer only fills what is left, and
+     a range that mixes both is re-read in full
+  6. a meter disconnect clears the read cache, so the next read goes upstream
 """
 
 from __future__ import annotations
@@ -74,13 +80,13 @@ def recv_frame(sock: socket.socket, timeout: float) -> modbus.RawFrame:
 
 
 def expect_registers(frame: modbus.RawFrame, expected_txid: int,
-                     addresses: list[int]) -> list[int]:
+                     addresses: list[int], bias: int = 0) -> list[int]:
     if frame.transaction_id != expected_txid:
         raise Failure(f"transaction id {frame.transaction_id:#06x} != {expected_txid:#06x}")
     if frame.is_exception:
         raise Failure(f"unexpected exception 0x{frame.pdu[1]:02X}")
     payload = modbus.decode_read_holding_response(frame)
-    expected = [((a * 3 + 7) & 0xFFFF) for a in addresses]
+    expected = [((a * 3 + 7 + bias) & 0xFFFF) for a in addresses]
     if list(payload.registers) != expected:
         raise Failure(f"registers {list(payload.registers)} != {expected} (wrong client got the answer?)")
     return expected
@@ -113,6 +119,9 @@ class Stack:
     def stats(self) -> dict:
         return http("GET", f"{self.status}/stats")
 
+    def meter_state(self) -> dict:
+        return http("GET", f"{self.meter}/state")
+
     def control(self, action: str) -> dict:
         return http("POST", f"{self.meter}/{action}")
 
@@ -122,6 +131,17 @@ class Stack:
 
     def offline(self, value: bool) -> None:
         self.control(f"offline?value={1 if value else 0}")
+
+    def read(self, txid: int, address: int, quantity: int,
+             timeout: float = 6.0, bias: int = 0) -> list[int]:
+        sock = open_read(self.gw_host, self.gw_port, txid, address, quantity,
+                         timeout=timeout)
+        try:
+            frame = recv_frame(sock, timeout)
+        finally:
+            sock.close()
+        return expect_registers(frame, txid,
+                                list(range(address, address + quantity)), bias)
 
 
 def _split(value: str) -> tuple[str, int]:
@@ -222,6 +242,135 @@ def scenario_disconnect(stack: Stack) -> str:
             f"with 0x0A; after recovery read returned {regs} (connects={connects})")
 
 
+def _meter_received(stack: Stack) -> int:
+    return stack.meter_state()["requests_received"]
+
+
+def scenario_cache_subrange(stack: Stack) -> str:
+    stack.reset()
+    http("POST", f"{stack.status}/cache/clear")
+    before = stack.stats()
+    regs = stack.read(0x0201, 10, 10)
+    sent = _meter_received(stack)
+    # A strict sub-range of the answer just read is one coherent snapshot.
+    sub = stack.read(0x0202, 12, 4)
+    if _meter_received(stack) != sent:
+        raise Failure("the repeated sub-range reached the meter instead of the cache")
+    after = stack.stats()
+    if after["cache_hits"] != before["cache_hits"] + 1:
+        raise Failure("gateway did not report a cache hit")
+    # 9..10 would need address 19, which was never read, so it must go upstream.
+    stack.read(0x0203, 9, 2)
+    if _meter_received(stack) != sent + 1:
+        raise Failure("a range outside the cached span did not reach the meter")
+    return (f"read 10..19 then 12..15: second answer {sub} came from cache "
+            f"(meter requests stayed {sent}, cache_hits={after['cache_hits']}); "
+            f"9..10 correctly went upstream (first read {regs})")
+
+
+def scenario_overlapping_reordered(stack: Stack) -> str:
+    stack.reset()
+    http("POST", f"{stack.status}/cache/clear")
+    stack.control("mode?value=reverse")
+    stack.control("window?ms=80")
+    before = stack.stats()
+    sent_before = _meter_received(stack)
+    # A covers 0..3, B (newer) covers 0..1; the meter answers B first.
+    a = open_read(stack.gw_host, stack.gw_port, 0x0301, 0, 4)
+    b = open_read(stack.gw_host, stack.gw_port, 0x0302, 0, 2)
+    try:
+        frame_a = recv_frame(a, 6.0)
+        frame_b = recv_frame(b, 6.0)
+        regs_a = expect_registers(frame_a, 0x0301, [0, 1, 2, 3])
+        regs_b = expect_registers(frame_b, 0x0302, [0, 1])
+    finally:
+        a.close()
+        b.close()
+    if _meter_received(stack) != sent_before + 2:
+        raise Failure("the two overlapping reads did not both reach the meter")
+
+    sent = _meter_received(stack)
+    # 0..1 comes from B (the newer answer) and 2..3 from A: both are single-
+    # response sub-ranges and must be served from cache.
+    if stack.read(0x0303, 0, 2) != regs_b:
+        raise Failure("cached 0..1 did not match the newer answer")
+    if stack.read(0x0304, 2, 2) != regs_a[2:]:
+        raise Failure("cached 2..3 did not match the older answer")
+    if _meter_received(stack) != sent:
+        raise Failure("an overlapping sub-range was not served from cache")
+    # 0..3 mixes the two answers, so it must be re-read in full.
+    fresh = stack.read(0x0305, 0, 4)
+    if _meter_received(stack) != sent + 1:
+        raise Failure("a range mixing two answers was answered without re-reading")
+    if fresh != regs_a:
+        raise Failure("the re-read range did not match the meter contents")
+    after = stack.stats()
+    if after["cache_hits"] != before["cache_hits"] + 2:
+        raise Failure(f"expected 2 cache hits, got {after['cache_hits'] - before['cache_hits']}")
+    return (f"A=[0..3] answered last, B=[0..1] first; cached 0..1={regs_b} and "
+            f"2..3={regs_a[2:]} without meter traffic; mixed 0..3 re-read "
+            f"(cache_hits +{after['cache_hits'] - before['cache_hits']})")
+
+
+def scenario_late_answer_fills_uncovered(stack: Stack) -> str:
+    stack.reset()
+    http("POST", f"{stack.status}/cache/clear")
+    # Hold the next answer just past the gateway's 3 s timeout, leaving time
+    # inside the 5 s cache window for the late answer to be useful.
+    stack.control("stall?count=1&ms=3300")
+    sock = open_read(stack.gw_host, stack.gw_port, 0x0401, 0, 4)
+    try:
+        frame = recv_frame(sock, 5.0)
+        expect_exception(frame, 0x0401, modbus.EXCEPTION_GATEWAY_TARGET_FAILED)
+    finally:
+        sock.close()
+    # Newer request covers only 0..1 and is answered immediately.
+    before = stack.stats()["late_responses_dropped"]
+    newer = stack.read(0x0402, 0, 2)
+    if not wait_for(lambda: stack.stats()["late_responses_dropped"] > before, 5.0):
+        raise Failure("the late answer never arrived")
+    # The late answer may fill 2..3 (no newer answer covered them) ...
+    sent = _meter_received(stack)
+    older_only = stack.read(0x0403, 2, 2)
+    if _meter_received(stack) != sent:
+        raise Failure("the late answer did not populate the uncovered addresses")
+    # ... but must not have overwritten 0..1 set by the newer request.
+    if stack.read(0x0404, 0, 2) != newer:
+        raise Failure("the late answer overwrote a newer reading")
+    if _meter_received(stack) != sent:
+        raise Failure("0..1 was not served from cache")
+    # 0..3 mixes the late and the newer answer, so it goes upstream.
+    stack.read(0x0405, 0, 4)
+    if _meter_received(stack) != sent + 1:
+        raise Failure("a range mixing a late and a newer answer was not re-read")
+    return (f"#1 (0..3) timed out; late answer filled 2..3={older_only} from cache "
+            f"but left 0..1={newer} from the newer read; mixed 0..3 re-read "
+            f"(late dropped={stack.stats()['late_responses_dropped']})")
+
+
+def scenario_cache_cleared_on_disconnect(stack: Stack) -> str:
+    stack.reset()
+    http("POST", f"{stack.status}/cache/clear")
+    stack.read(0x0501, 100, 2)
+    if stack.stats()["cache_entries"] < 2:
+        raise Failure("nothing was cached to begin with")
+    stack.offline(True)
+    if not wait_for(lambda: not stack.stats()["upstream_connected"], 5.0):
+        raise Failure("gateway still reports the meter as connected")
+    if stack.stats()["cache_entries"] != 0:
+        raise Failure("cache survived the meter disconnect")
+    stack.offline(False)
+    if not wait_for(lambda: stack.stats()["upstream_connected"], 10.0):
+        raise Failure("gateway did not reconnect")
+    sent = _meter_received(stack)
+    regs = stack.read(0x0502, 100, 2)
+    if _meter_received(stack) != sent + 1:
+        raise Failure("the read after reconnect was served from a stale cache")
+    invalidations = stack.stats()["cache_invalidations"]
+    return (f"cached entries went to 0 on disconnect; read after reconnect "
+            f"returned {regs} and did reach the meter (invalidations={invalidations})")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gateway", default="127.0.0.1:5020")
@@ -234,6 +383,11 @@ def main() -> int:
         ("same transaction id, reordered answers", scenario_same_txid),
         ("timeout, retry, late answer dropped", scenario_timeout_retry),
         ("meter disconnect, fail fast, recover", scenario_disconnect),
+        ("repeated sub-range served from cache", scenario_cache_subrange),
+        ("overlapping, reordered reads", scenario_overlapping_reordered),
+        ("late answer fills only uncovered addresses",
+         scenario_late_answer_fills_uncovered),
+        ("disconnect clears the cache", scenario_cache_cleared_on_disconnect),
     ]
     failures = 0
     for title, run in scenarios:

@@ -32,6 +32,15 @@ def register_value(address: int) -> int:
     return (address * 3 + 7) & 0xFFFF
 
 
+def value_with_bias(address: int, bias: int) -> int:
+    """The reading the meter currently holds for ``address``.
+
+    ``bias`` lets the demo change what the meter is measuring (as if the load
+    or temperature moved) without touching the request/response machinery.
+    """
+    return (register_value(address) + bias) & 0xFFFF
+
+
 @dataclass
 class MeterSettings:
     delay_ms: float = 0.0
@@ -40,6 +49,20 @@ class MeterSettings:
     stall_next: int = 0
     stall_ms: float = 5000.0
     order_stagger_ms: float = DEFAULT_ORDER_STAGGER_MS
+    reading_bias: int = 0
+
+
+@dataclass
+class _Inbound:
+    """A request plus the readings frozen when it arrived.
+
+    The values are sampled on receipt, not when the answer is finally written,
+    so a delayed response still reports what the meter measured at the moment
+    the request reached it.
+    """
+
+    frame: modbus.RawFrame
+    response: bytes
 
 
 @dataclass
@@ -62,6 +85,7 @@ class MeterSimulator:
         self.settings = MeterSettings()
         self.received: list[dict] = []
         self.sent: list[dict] = []
+        self.requests_received = 0
         self.connections_accepted = 0
         self.connections_rejected = 0
         self._server: asyncio.base_events.Server | None = None
@@ -105,6 +129,8 @@ class MeterSimulator:
             self.settings.stall_ms = max(0.0, float(changes["stall_ms"]))
         if "order_stagger_ms" in changes and changes["order_stagger_ms"] is not None:
             self.settings.order_stagger_ms = max(0.0, float(changes["order_stagger_ms"]))
+        if "reading_bias" in changes and changes["reading_bias"] is not None:
+            self.settings.reading_bias = int(changes["reading_bias"]) & 0xFFFF
         if "offline" in changes and changes["offline"] is not None:
             await self.set_offline(bool(changes["offline"]))
 
@@ -124,6 +150,7 @@ class MeterSimulator:
             "client": self._conn.peer if self._conn else None,
             "connections_accepted": self.connections_accepted,
             "connections_rejected": self.connections_rejected,
+            "requests_received": self.requests_received,
             "settings": {
                 "delay_ms": self.settings.delay_ms,
                 "mode": self.settings.mode,
@@ -131,6 +158,7 @@ class MeterSimulator:
                 "stall_next": self.settings.stall_next,
                 "stall_ms": self.settings.stall_ms,
                 "order_stagger_ms": self.settings.order_stagger_ms,
+                "reading_bias": self.settings.reading_bias,
             },
             "received": self.received[-20:],
             "sent": self.sent[-20:],
@@ -189,7 +217,12 @@ class MeterSimulator:
                 except modbus.ModbusDecodeError as exc:
                     log.warning("meter: bad frame from %s: %s", conn.peer, exc)
                     return
-                conn.inbox.put_nowait(frame)
+                self.requests_received += 1
+                # The reading is determined here, on receipt.  Anything that
+                # happens while the answer is delayed or reordered must not
+                # change what this request is answered with.
+                conn.inbox.put_nowait(_Inbound(frame=frame,
+                                               response=self._build_response(frame)))
                 self._record_received(frame)
 
     async def _worker(self, conn: _Connection) -> None:
@@ -200,10 +233,10 @@ class MeterSimulator:
                 await asyncio.sleep(self.request_window)
                 while not conn.inbox.empty():
                     batch.append(conn.inbox.get_nowait())
-            for index, frame in enumerate(batch):
-                self._schedule_response(conn, frame, index, len(batch))
+            for index, item in enumerate(batch):
+                self._schedule_response(conn, item, index, len(batch))
 
-    def _schedule_response(self, conn: _Connection, frame: modbus.RawFrame,
+    def _schedule_response(self, conn: _Connection, item: _Inbound,
                            index: int, batch_size: int) -> None:
         settings = self.settings
         delay = settings.delay_ms / 1000.0
@@ -215,11 +248,11 @@ class MeterSimulator:
             delay += (batch_size - 1 - index) * settings.order_stagger_ms / 1000.0
         else:
             delay += index * 0.001
-        task = asyncio.create_task(self._respond_later(conn, frame, delay))
+        task = asyncio.create_task(self._respond_later(conn, item, delay))
         conn.inflight.add(task)
         task.add_done_callback(conn.inflight.discard)
 
-    async def _respond_later(self, conn: _Connection, frame: modbus.RawFrame,
+    async def _respond_later(self, conn: _Connection, item: _Inbound,
                              delay: float) -> None:
         try:
             if delay > 0:
@@ -227,10 +260,9 @@ class MeterSimulator:
             if not conn.open or self.settings.offline:
                 log.info("meter: suppressed response (connection closed/offline)")
                 return
-            response = self._build_response(frame)
-            conn.writer.write(response)
+            conn.writer.write(item.response)
             await conn.writer.drain()
-            self._record_sent(frame, response)
+            self._record_sent(item.frame, item.response)
         except (ConnectionError, OSError) as exc:
             log.info("meter: write failed on %s: %s", conn.peer, exc)
 
@@ -268,7 +300,8 @@ class MeterSimulator:
                 frame.transaction_id, frame.unit_id, frame.function_code,
                 modbus.EXCEPTION_ILLEGAL_DATA_ADDRESS,
             ).encode()
-        values = tuple(register_value(addr) for addr in range(start, start + quantity))
+        values = tuple(value_with_bias(addr, self.settings.reading_bias)
+                       for addr in range(start, start + quantity))
         return modbus.ReadHoldingResponse(
             frame.transaction_id, frame.unit_id, values
         ).encode()

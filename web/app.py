@@ -115,6 +115,19 @@ def api_gateway_state():
         return jsonify({"ok": False, "error": str(exc)}), 502
 
 
+@app.post("/api/gateway/cache/clear")
+def api_gateway_cache_clear():
+    req = urllib.request.Request(
+        f"http://{GATEWAY_STATUS_HOST}:{GATEWAY_STATUS_PORT}/cache/clear",
+        method="POST", data=b"",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=3) as response:
+            return jsonify(json.loads(response.read().decode() or "{}"))
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"ok": False, "error": str(exc)}), 502
+
+
 @app.post("/api/read")
 def api_read():
     spec = request.get_json(silent=True) or {}
@@ -143,7 +156,7 @@ def api_meter_state():
 
 @app.post("/api/meter/<action>")
 def api_meter(action: str):
-    allowed = {"delay", "mode", "offline", "stall", "reset", "window"}
+    allowed = {"delay", "mode", "offline", "stall", "reset", "window", "reading"}
     if action not in allowed:
         return jsonify({"ok": False, "error": "unknown action"}), 404
     payload = request.get_json(silent=True) or {}
